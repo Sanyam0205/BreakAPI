@@ -62,21 +62,21 @@ The counts below were measured on the current practice API. A run should match t
 - **Tests:** routes that answer without a login, and tokens that can be forged.
 - **How:** repeats protected requests with no token and with tampered copies of alice's token, including an unsigned one. It also tries a list of weak signing keys offline.
 - **Perform:** press **Run**, then compare the two critical findings.
-- **Expect:** 26 requests and 9 findings: 2 critical, 1 high, 6 low. The low ones are data-quality indicators that need human review.
+- **Expect:** 26 requests and 10 findings: 2 critical, 2 high, 6 low. One high is a password hash in the user record, which passive analysis spots in any response. The low ones are data-quality indicators that need human review.
 
 ### Cross-account access, or IDOR (`authz`)
 
 - **Tests:** whether one user can read another user's data, and whether an ordinary user can reach admin functions.
 - **How:** requests alice's and bob's records as each other, then compares the answers. It also tries admin routes as an ordinary user.
 - **Perform:** press **Run**, then open a **Cross-account data access** finding and read its evidence.
-- **Expect:** 11 requests and 4 findings: 3 high, 1 info.
+- **Expect:** 11 requests and 5 findings: 4 high (one is the password hash in the user record), 1 info.
 
 ### Input handling (`input`)
 
 - **Tests:** whether unusual input changes how the server behaves: SQL errors, stack traces and reflected script.
 - **How:** puts a quote character and a harmless marker into query parameters using GET requests only, so nothing is changed.
 - **Perform:** press **Run**, then open **Possible SQL injection**.
-- **Expect:** 21 requests and 3 findings: 1 high, 2 medium.
+- **Expect:** 21 requests and 4 findings: 2 high (one is the password hash in the user record), 2 medium.
 
 ### Server-side data validation (`validation`)
 
@@ -120,8 +120,8 @@ The counts below were measured on the current practice API. A run should match t
 
 | Phase | Requests | Findings |
 | --- | --- | --- |
-| 1. Before the fix | 73 | 23 |
-| 2. After the fix | 77 | 10, with the retest showing 13 fixed, 10 still open and 0 new |
+| 1. Before the fix | 73 | 24 |
+| 2. After the fix | 77 | 10, with the retest showing 14 fixed, 10 still open and 0 new |
 
 The 10 still open are real: this patch doesn't cover everything, such as the `.env` file. That is the point of retesting.
 
@@ -130,7 +130,7 @@ The 10 still open are real: this patch doesn't cover everything, such as the `.e
 - **Tests:** all nine test categories in one scan.
 - **How:** runs each category in turn, with writes opted in, and rate limiting last.
 - **Perform:** press **Run**, then press **Report** and read it from the top.
-- **Expect:** 108 requests, 34 of them writes, 0 DELETE and 43 findings, 2 of them critical and 12 high.
+- **Expect:** 108 requests, 34 of them writes, 0 DELETE and 44 findings, 2 of them critical and 13 high.
 
 ---
 

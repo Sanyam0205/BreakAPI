@@ -339,5 +339,11 @@ Every page, including reports, ends with a fixed, centred strip reading "This is
 ## Report exports
 The scan view's action row offers `Report` (HTML), `JSON` and `SARIF` as ghost buttons next to `Retest`; the two data exports download as files.
 
+## Triage in the man page
+A `TRIAGE` section sits between FIX and EVIDENCE. It shows the current mark in ink ("false positive" or "accepted risk", bold) with who, when and any reopen date in dim, then the reason. On a finished scan it adds a standard form: a `select` (False positive / Accepted risk), a required reason input, an optional "Reopen on" date, and a small default button (`Update mark` when marked, plus a ghost `Reopen now`). While a scan runs the mark is shown read-only, because the view re-renders. A marked finding keeps its severity tag; its list line adds `· false positive` (or `accepted risk`) in ink after the endpoint. Triage state is not a severity, so it never takes a colour (The Colour Does Jobs Rule), and a marked finding is never hidden or dimmed. The printed report adds a "Triaged:" line under Fix.
+
+## Scan tokens in Settings
+The owner's Settings tab has a "Scan tokens for CI" pane between "Add a member" and the danger zone. A plain table (name, state, expires, last used) lists the tokens, with a small danger `Revoke` button on live ones (states are plain words; none takes a colour). A new token is shown once in a green-bordered note (`note ok`) above the table, in a `pre` with `user-select: all`, and disappears on the next render. The form below it is a name, a day count (1–90, placeholder 30) and the owner's password, with a small default `Create token` button that is disabled, with a dim explanation, at 5 live tokens. A help paragraph states what a token can and cannot do. Scans a token started say "via token “name”" after "by" in the scan header.
+
 ## Check status in the scan strip
 Each check shows `done` (finding count), `running…`, `off`, `incomplete` or `failed`. `failed` means the check hit an internal error and the rest of the scan continued; it uses the same neutral dash as `incomplete`, with the word in the tooltip. The scan itself ends `completed`.

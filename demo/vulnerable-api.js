@@ -43,7 +43,7 @@ export function demoTokens() {
 
 /**
  * Options (also read from env by the CLI below):
- *   fixed        DEMO_FIXED=1        patch IDOR, missing auth, admin check, alg=none and CORS (for retest demos)
+ *   fixed        DEMO_FIXED=1        patch IDOR, missing auth, admin check, alg=none, CORS and the returned password hashes (for retest demos)
  *   rateLimit    DEMO_RATE_LIMIT=N   answer 429 after N requests per second per client
  *   verifyToken  DEMO_VERIFY_TOKEN   serve it at /.well-known/breakapi-verification.txt (a string, or a function returning one)
  */
@@ -54,6 +54,8 @@ export function createDemoServer({ fixed = false, rateLimit = 0, verifyToken = '
     2: { id: 2, name: 'Bob', email: 'bob@demo.test', role: 'user' },
     3: { id: 3, name: 'Root', email: 'root@demo.test', role: 'admin' },
   };
+  // The stored password hash of a seeded user. Fake: bcrypt-shaped, not the hash of any password.
+  const storedHash = (id) => (id in { 1: 1, 2: 1, 3: 1 } ? `$2b$10$${`DemoFakeHash${id}NotARealPassword`.padEnd(53, '0')}` : null);
   const orders = { 1: [{ id: 101, item: 'Keyboard' }], 2: [{ id: 201, item: 'Monitor' }] };
   const orderPrice = 49.9; // the server-side price of the demo item
   let nextUserId = 100;
@@ -171,7 +173,9 @@ export function createDemoServer({ fixed = false, rateLimit = 0, verifyToken = '
     }
     if ((m = route('GET', /^\/api\/users\/(\d+)$/))) { // VULNERABLE: IDOR — no ownership check
       if (fixed && Number(m[1]) !== auth.sub && auth.role !== 'admin') return send(404, { error: 'not found' });
-      return users[m[1]] ? send(200, users[m[1]]) : send(404, { error: 'not found' });
+      if (!users[m[1]]) return send(404, { error: 'not found' });
+      // VULNERABLE: the lookup returns the whole stored row, password hash included
+      return send(200, fixed || !storedHash(m[1]) ? users[m[1]] : { ...users[m[1]], passwordHash: storedHash(m[1]) });
     }
     if ((m = route('GET', /^\/api\/users\/(\d+)\/orders$/))) { // secure: ownership enforced
       if (Number(m[1]) !== auth.sub) return send(403, { error: 'forbidden' });

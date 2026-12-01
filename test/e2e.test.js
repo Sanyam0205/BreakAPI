@@ -229,6 +229,9 @@ test('full scan finds the demo API weaknesses without sending DELETE or writes',
   has(/medium Stack trace exposed/);
   has(/medium No rate limiting observed/);
   has(/low Server technology and version disclosed/);
+  has(/high Sensitive data exposed in response @ GET \/api\/users\/\{id\}/);
+  const leak = scan.findings.find((f) => f.title === 'Sensitive data exposed in response');
+  assert.equal(leak.confidence, 'high', 'a bcrypt-shaped value is high confidence');
 
   // The properly protected orders endpoint must not be flagged.
   assert.ok(!titles.some((t) => /\/orders/.test(t)), 'orders endpoint should not be flagged');
@@ -238,6 +241,11 @@ test('full scan finds the demo API weaknesses without sending DELETE or writes',
   // Secrets never appear in stored evidence or logs.
   const stored = readFileSync(join(dataDir, 'db.json'), 'utf8');
   assert.ok(!stored.includes(demoTokens().alice.split('.')[2]), 'raw token must not be stored');
+  // The demo's password hashes are in many responses (users, me, BOLA evidence): none may be stored.
+  assert.ok(!stored.includes('DemoFakeHash'), 'a sensitive response value must not be stored anywhere');
+  const exported = await api('GET', `/api/scans/${start.body.id}/report.json`);
+  assert.equal(exported.status, 200);
+  assert.ok(!JSON.stringify(exported.body).includes('DemoFakeHash'), 'nor reach the JSON export');
 });
 
 test('request budget halts the scan', async () => {
@@ -378,6 +386,7 @@ test('an API that validates and recomputes server-side gets no synthetic finding
     assert.ok(scan.writesSent >= 10, `synthetic checks ran (${scan.writesSent} writes)`);
     const noisy = scan.findings.filter((f) => ['validation', 'identity', 'logic'].includes(f.check) || /^dataquality|^passive\|cookie/.test(f.key));
     assert.deepEqual(noisy.map((f) => f.title), []);
+    assert.deepEqual(scan.findings.filter((f) => f.title === 'Sensitive data exposed in response'), [], 'the fixed demo returns no hashes');
   } finally {
     fixed.close();
   }
@@ -588,4 +597,80 @@ test('JSON and SARIF exports carry the findings and limits, hold no secrets, and
   const outsider = `bp_sid=${login.headers.get('set-cookie').match(/bp_sid=([^;]+)/)[1]}`;
   assert.equal((await get(`/api/scans/${started.id}/report.json`, outsider)).status, 404);
   assert.equal((await get(`/api/scans/${started.id}/report.sarif`, outsider)).status, 404);
+});
+
+test('triage: a member marks a finding with a reason; it stays visible everywhere and carries across retests', async () => {
+  const id = await setupProject('triage');
+  const first = await waitForScan((await api('POST', `/api/projects/${id}/scans`, {})).body.id);
+  const target = first.findings.find((f) => f.title === 'Sequential numeric identifiers ("id")') || first.findings.at(-1);
+  const other = first.findings.find((f) => f.key !== target.key);
+  const triage = (body) => api('PUT', `/api/projects/${id}/triage`, body);
+  const get = (path) => fetch(base + path, { headers: { cookie: `bp_sid=${TOKEN}` } });
+
+  // Fail closed: a reason is required, the state and key must be known, an expiry must be a future date.
+  for (const bad of [
+    { key: target.key, state: 'false-positive' },
+    { key: target.key, state: 'false-positive', reason: '   ' },
+    { key: target.key, state: 'false-positive', reason: 'x'.repeat(501) },
+    { key: target.key, state: 'ignored', reason: 'r' },
+    { key: target.key, state: 'accepted-risk', reason: 'r', expiresAt: '2001-01-01' },
+    { key: target.key, state: 'accepted-risk', reason: 'r', expiresAt: 'tomorrow' },
+    { key: 'authz|nope|GET /x', state: 'false-positive', reason: 'r' },
+    { key: { $ne: 1 }, state: 'false-positive', reason: 'r' },
+  ]) assert.equal((await triage(bad)).status, 400, JSON.stringify(bad));
+
+  const until = new Date(Date.now() + 7 * 86400_000).toISOString().slice(0, 10);
+  const marked = await triage({ key: target.key, state: 'accepted-risk', reason: 'Ids are not secret here; access is checked.', expiresAt: until });
+  assert.equal(marked.status, 200, JSON.stringify(marked.body));
+
+  // Never hidden: same number of findings, the mark attached to the one finding.
+  const scan = (await api('GET', `/api/scans/${first.id}`)).body;
+  assert.equal(scan.findings.length, first.findings.length);
+  const t = scan.findings.find((f) => f.key === target.key).triage;
+  assert.equal(t.state, 'accepted-risk');
+  assert.equal(t.reason, 'Ids are not secret here; access is checked.');
+  assert.equal(t.by, 'owner@example.com');
+  assert.ok(Date.parse(t.at) && t.expiresAt.startsWith(until));
+  assert.equal(scan.findings.find((f) => f.key === other.key).triage, undefined, 'unmarked findings carry no mark');
+
+  // The HTML report, the JSON export and SARIF (as suppressions) all show it.
+  const html = await (await get(`/reports/${first.id}`)).text();
+  assert.match(html, /accepted risk/i);
+  assert.match(html, /Ids are not secret here; access is checked\./);
+  const j = await (await get(`/api/scans/${first.id}/report.json`)).json();
+  assert.equal(j.scan.findings.length, first.findings.length);
+  assert.equal(j.scan.findings.find((f) => f.key === target.key).triage.state, 'accepted-risk');
+  const z = await (await get(`/api/scans/${first.id}/report.sarif`)).json();
+  assert.equal(z.runs[0].results.length, first.findings.length);
+  const r = z.runs[0].results.find((x) => x.partialFingerprints['breakapi/key'] === target.key);
+  assert.deepEqual(r.suppressions, [{ kind: 'external', status: 'accepted', justification: 'Ids are not secret here; access is checked.' }]);
+  assert.equal(z.runs[0].results.find((x) => x.partialFingerprints['breakapi/key'] === other.key).suppressions, undefined);
+
+  // A retest keeps the mark on the same finding.
+  const second = await waitForScan((await api('POST', `/api/scans/${first.id}/rerun`, {})).body.id);
+  assert.equal((await api('GET', `/api/scans/${second.id}`)).body.findings.find((f) => f.key === target.key).triage.state, 'accepted-risk');
+
+  // An expired mark reverts to open (the stored record keeps who and why).
+  const stored = app.store.data.projects[id].triage.find((x) => x.key === target.key);
+  stored.expiresAt = new Date(Date.now() - 1000).toISOString();
+  assert.equal((await api('GET', `/api/scans/${second.id}`)).body.findings.find((f) => f.key === target.key).triage, undefined);
+  const z2 = await (await get(`/api/scans/${second.id}/report.sarif`)).json();
+  assert.equal(z2.runs[0].results.find((x) => x.partialFingerprints['breakapi/key'] === target.key).suppressions, undefined);
+
+  // Re-marking replaces the mark; "open" removes it. Every change is audited.
+  assert.equal((await triage({ key: target.key, state: 'false-positive', reason: 'Checked by hand.' })).status, 200);
+  assert.equal((await api('GET', `/api/scans/${second.id}`)).body.findings.find((f) => f.key === target.key).triage.expiresAt, null);
+  assert.equal((await triage({ key: target.key, state: 'open' })).status, 200);
+  assert.equal((await api('GET', `/api/scans/${second.id}`)).body.findings.find((f) => f.key === target.key).triage, undefined);
+  const audit = (await api('GET', `/api/projects/${id}/audit`)).body.filter((e) => e.event === 'finding.triage');
+  assert.deepEqual(audit.map((e) => e.state), ['accepted-risk', 'false-positive', 'open']);
+  assert.ok(audit.every((e) => e.by === 'owner@example.com' && e.key === target.key));
+
+  // Someone who is not a member gets the same 404 as for any project of others.
+  const issued = await api('POST', '/api/admin/users', { email: 'triage-outsider@example.com', name: 'Out', password: 'another-long-passphrase-2' });
+  const c = issued.body.credentials;
+  const login = await fetch(`${base}/api/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-breakapi': '1' }, body: JSON.stringify({ email: c.email, password: c.password, setupToken: c.setupToken }) });
+  const outsider = `bp_sid=${login.headers.get('set-cookie').match(/bp_sid=([^;]+)/)[1]}`;
+  const r404 = await fetch(`${base}/api/projects/${id}/triage`, { method: 'PUT', headers: { 'content-type': 'application/json', 'x-breakapi': '1', cookie: outsider }, body: JSON.stringify({ key: target.key, state: 'false-positive', reason: 'mine now' }) });
+  assert.equal(r404.status, 404);
 });

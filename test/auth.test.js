@@ -345,6 +345,22 @@ test('embedded simulation config: needs a public address, excludes the remote se
   assert.match(configProblems(loadConfig({ BREAKAPI_SIM_EMBED_DIR: './sim', BREAKAPI_SIM_PUBLIC_URL: 'https://x.example.com/app' })).join(' '), /origin/);
   assert.match(configProblems(loadConfig({ BREAKAPI_SIM_EMBED_DIR: './sim', BREAKAPI_PUBLIC_URL: 'https://x.example.com', BREAKAPI_SIM_URL: 'https://sim.example.com', BREAKAPI_SIM_CONTROL_KEY: key })).join(' '), /not both/);
   assert.deepEqual(configProblems(loadConfig({ BREAKAPI_SIM_EMBED_DIR: './sim', BREAKAPI_SIM_PUBLIC_URL: 'http://localhost:7300' })), [], 'a laptop may use http');
+  // On a laptop bound to loopback, the embedded sim defaults to this server's own address.
+  const laptop = loadConfig({ BREAKAPI_SIM_EMBED_DIR: './sim', PORT: '7400' });
+  assert.equal(laptop.simPublicUrl, 'http://127.0.0.1:7400');
+  assert.deepEqual(configProblems(laptop), []);
+  // Anything reachable by others still has to say: production, an https public URL, Replit, or a non-loopback bind.
+  for (const env of [
+    { BREAKAPI_ENV: 'production' },
+    { REPL_ID: 'x' },
+    { HOST: '0.0.0.0' },
+  ]) {
+    const c = loadConfig({ BREAKAPI_SIM_EMBED_DIR: './sim', ...env });
+    assert.equal(c.simPublicUrl, '', JSON.stringify(env));
+    assert.match(configProblems(c).join(' '), /BREAKAPI_SIM_PUBLIC_URL/, JSON.stringify(env));
+  }
+  assert.equal(loadConfig({ BREAKAPI_SIM_EMBED_DIR: './sim', BREAKAPI_SIM_PUBLIC_URL: 'http://localhost:9999' }).simPublicUrl, 'http://localhost:9999', 'an explicit value wins');
+  assert.equal(loadConfig({ PORT: '7400' }).simPublicUrl, '', 'no default without an embedded sim');
 });
 
 test('production config: refuses unsafe settings and local or private targets', async () => {

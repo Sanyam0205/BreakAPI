@@ -57,6 +57,9 @@ export function loadConfig(env = process.env, overrides = {}) {
     ...overrides,
   };
   if (overrides.mail) c.mail = { ...c.mail, ...overrides.mail };
+  // On a laptop (not hosted, bound to loopback) the embedded sim is reached on this server's own address.
+  // Anything reachable by others must still set BREAKAPI_SIM_PUBLIC_URL explicitly.
+  if (c.simEmbedDir && !c.simPublicUrl && !c.hosted && ['127.0.0.1', 'localhost'].includes(c.host)) c.simPublicUrl = `http://127.0.0.1:${c.port}`;
   return c;
 }
 

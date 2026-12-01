@@ -1,5 +1,6 @@
 import { escapeHtml as e, SEVERITIES } from './util.js';
 import { TEST_LABELS } from './scope.js';
+import { TRIAGE_LABELS } from './triage.js';
 import { AUTH_LIMITATIONS, LEGAL_NOTICE, UNDERTAKING_CLAUSES } from './undertaking.js';
 
 export const LIMITATIONS = [
@@ -60,6 +61,7 @@ ${sec('FINDINGS', scan.findings.length ? scan.findings.map((f, i) => `<article c
   <p>${e(f.description)}</p>
   <p><b>Impact.</b> ${e(f.impact)}</p>
   <p><b>Fix.</b> ${e(f.remediation)}</p>
+  ${f.triage ? `<p class="triage"><b>Triaged: ${e(TRIAGE_LABELS[f.triage.state] || f.triage.state)}.</b> ${e(f.triage.reason)} <span class="dim">(${e(f.triage.by)}, ${fmt(f.triage.at)}${f.triage.expiresAt ? `; reopens ${fmt(f.triage.expiresAt)}` : ''})</span></p>` : ''}
   ${(f.evidence || []).length ? `<details class="screen-only"><summary>Evidence (${f.evidence.length})</summary>${f.evidence.map(evidenceBlock).join('')}</details><div class="print-only">${f.evidence.map(evidenceBlock).join('')}</div>` : ''}
 </article>`).join('') : '<p class="dim">None.</p>')}
 

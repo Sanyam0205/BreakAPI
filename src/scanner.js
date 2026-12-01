@@ -11,7 +11,7 @@ import validation from './checks/validation.js';
 import identity from './checks/identity.js';
 import logic from './checks/logic.js';
 import ratelimit from './checks/ratelimit.js';
-import { analyzeResponse } from './checks/passive.js';
+import { analyzeResponse, SENSITIVE_MASK } from './checks/passive.js';
 
 // Rate limiting runs last so its burst cannot starve the other checks of budget.
 const CHECKS = [config, exposure, authn, authz, input, validation, identity, logic, ratelimit];
@@ -47,14 +47,22 @@ export function makeScrubber(accounts) {
     if (a.authType === 'cookie') for (const part of s.split(';')) secrets.add(part.slice(part.indexOf('=') + 1).trim());
   }
   const pairs = [];
-  for (const s of secrets) if (s.length >= 8) for (const form of new Set(secretForms(s))) pairs.push([form, mask(s)]);
-  pairs.sort((x, y) => y[0].length - x[0].length);
+  const known = new Set();
+  const addPairs = (s, m) => {
+    if (s.length < 8 || known.has(s)) return;
+    known.add(s);
+    for (const form of new Set(secretForms(s))) pairs.push([form, m]);
+    pairs.sort((x, y) => y[0].length - x[0].length);
+  };
+  for (const s of secrets) addPairs(s, mask(s));
   const walk = (v) => {
     if (typeof v === 'string') return pairs.reduce((t, [form, m]) => t.replaceAll(form, m), v);
     if (Array.isArray(v)) return v.map(walk);
     if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, walk(x)]));
     return v;
   };
+  /** A sensitive value found in a response during the scan: masked whole from now on (no prefix kept). */
+  walk.add = (s) => addPairs(String(s ?? ''), SENSITIVE_MASK);
   return walk;
 }
 
@@ -131,6 +139,8 @@ export async function runScan({ store, key, checks = CHECKS }, scanId) {
   let current = 'passive';
 
   const report = (f) => {
+    // Sensitive values found in a response are scrubbed from everything stored from now on, deduplicated or not.
+    for (const v of f.secretValues || []) scrub.add(v);
     if (keys.has(f.key)) return;
     keys.add(f.key);
     scan.findings.push(scrub({ id: newId('f'), confidence: 'high', check: current, at: nowIso(), ...f }));
@@ -182,6 +192,9 @@ export async function runScan({ store, key, checks = CHECKS }, scanId) {
     }
   } finally {
     scan.finishedAt = nowIso();
+    // A sensitive value first seen late in the scan may echo in findings or log lines stored before it.
+    scan.findings = scan.findings.map(scrub);
+    scan.log = scan.log.map(scrub);
     scan.findings.sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity));
     const prev = scan.previousScanId && store.data.scans[scan.previousScanId];
     if (prev) scan.comparison = compare(prev, scan);

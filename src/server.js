@@ -12,6 +12,11 @@ import { challengeHost } from './verify.js';
 import { createScan, runScan, running, audit } from './scanner.js';
 import { renderReport, LIMITATIONS } from './report.js';
 import { toSarif } from './sarif.js';
+import { setTriage, withTriage, TriageError } from './triage.js';
+import {
+  TOKEN_DEFAULT_DAYS, TOKEN_MAX_LIVE_PER_PROJECT, TOKEN_SCAN_STARTS_PER_HOUR, TOKEN_CALLS_PER_MINUTE, TOKEN_FAILURES_PER_15_MIN, TOKEN_NAME_MAX,
+  looksLikeScanToken, newScanToken, parseDays, tokenProblem,
+} from './scantokens.js';
 import { createLab } from './lab.js';
 import { createSimClient, SimError } from './simclient.js';
 import { startEmbeddedSim, SIM_PREFIX } from './simembed.js';
@@ -146,6 +151,7 @@ export function createApp({ config, log = console } = {}) {
   data.users ??= {};
   data.sessions ??= {};
   data.tokens ??= {};
+  data.scanTokens ??= {}; // CI scan tokens by sha256 of the token; only the hash is stored (src/scantokens.js)
   data.systemAudit ??= [];
   const key = config.secretKey ? Buffer.from(config.secretKey, 'base64') : loadKey(config.dataDir);
   const mailer = createMailer(config, { log });
@@ -347,6 +353,7 @@ export function createApp({ config, log = console } = {}) {
       delete data.scans[id];
     }
     revokeTokens((t) => t.projectId === p.id);
+    for (const [h, t] of Object.entries(data.scanTokens)) if (t.projectId === p.id) delete data.scanTokens[h];
     delete data.projects[p.id];
     sysAudit('project.deleted', { name: p.name, by: byEmail });
     store.saveNow();
@@ -382,7 +389,8 @@ export function createApp({ config, log = console } = {}) {
     return result;
   };
 
-  const startScan = async (project, user, previousScanId) => {
+  /** `via` is `{ tokenId, tokenName }` when a CI scan token started it; `user` is then the token's creator. */
+  const startScan = async (project, user, previousScanId, via = null) => {
     if (runningScansFor(project.id).length) throw new HttpError(409, 'A scan is already running for this project.');
     // Lab runs have their own cap, so anonymous demo visitors can't use up the slots for real scans.
     const busy = [...running.keys()].filter((id) => data.scans[id]).length;
@@ -394,12 +402,88 @@ export function createApp({ config, log = console } = {}) {
       if (!r.ok) throw new HttpError(422, `Scan blocked: re-verification of "${entry}" failed. ${r.error}`);
     }
     const scan = createScan(store, project, { previousScanId });
-    scan.startedBy = { userId: user.id, email: user.email, name: user.name, emailVerifiedAt: user.emailVerifiedAt };
+    scan.startedBy = { userId: user.id, email: user.email, name: user.name, emailVerifiedAt: user.emailVerifiedAt, ...(via ? { tokenId: via.tokenId, tokenName: via.tokenName } : {}) };
     scan.verificationSnapshot = hostStatus(project);
-    audit(project, 'scan.requested', { scanId: scan.id, by: user.email });
+    audit(project, 'scan.requested', { scanId: scan.id, by: via ? `token "${via.tokenName}"` : user.email, ...(via ? { tokenId: via.tokenId } : {}) });
     store.saveNow();
     runScan({ store, key }, scan.id).catch((err) => log.error?.('scan crashed', err));
     return scan;
+  };
+
+  // ----- scan tokens for CI (src/scantokens.js): project-scoped, hashed at rest, every use audited -----
+  const tokensOf = (projectId) => Object.values(data.scanTokens).filter((t) => t.projectId === projectId);
+  const tokenCtx = (rec) => ({ project: data.projects[rec.projectId], creator: data.users[rec.createdBy], accessEnded });
+  const liveTokens = (projectId) => tokensOf(projectId).filter((t) => !tokenProblem(t, tokenCtx(t)));
+  const tokenView = (rec) => {
+    const problem = tokenProblem(rec, tokenCtx(rec));
+    const state = rec.revokedAt ? 'revoked' : new Date(rec.expiresAt) <= new Date() ? 'expired' : problem ? 'inactive' : 'active';
+    return { id: rec.id, name: rec.name, state, ...(state === 'inactive' ? { problem } : {}), createdAt: rec.createdAt, expiresAt: rec.expiresAt, lastUsedAt: rec.lastUsedAt, revokedAt: rec.revokedAt, revokedReason: rec.revokedReason || null, createdBy: data.users[rec.createdBy]?.email || null };
+  };
+  /** Ends a token now, and stops the scans it started (a credential that may have leaked must not keep scanning). */
+  const endToken = (project, rec, reason, by) => {
+    if (rec.revokedAt) return;
+    rec.revokedAt = nowIso();
+    rec.revokedReason = reason;
+    for (const [id, ctl] of running) {
+      if (data.scans[id]?.startedBy?.tokenId !== rec.id) continue;
+      ctl.stopReason ??= `The scan token "${rec.name}" was revoked.`;
+      ctl.userStopped = true;
+    }
+    audit(project, 'token.revoked', { tokenId: rec.id, name: rec.name, reason, by });
+  };
+  const endProjectTokens = (project, reason, by) => {
+    for (const rec of tokensOf(project.id)) endToken(project, rec, reason, by);
+  };
+  /**
+   * One audit entry per use. `fold` joins a repeat of the same read (a status poll) onto the previous entry
+   * as a count, so every use is recorded without a long CI run filling the log.
+   */
+  const tokenAudit = (project, rec, action, detail = {}, { fold = false } = {}) => {
+    const last = project.audit?.at(-1);
+    if (fold && last && last.event === 'token.used' && last.tokenId === rec.id && last.action === action && last.scanId === detail.scanId) {
+      last.count = (last.count || 1) + 1;
+      last.lastAt = nowIso();
+      return;
+    }
+    audit(project, 'token.used', { tokenId: rec.id, by: `token "${rec.name}"`, action, ...detail });
+  };
+  const tokenRefusal = (project, rec, reason, what) => {
+    if (!project) return;
+    const last = project.audit?.at(-1);
+    if (last?.event === 'token.refused' && last.tokenId === rec.id && last.reason === reason && last.what === what) {
+      last.count = (last.count || 1) + 1;
+      last.lastAt = nowIso();
+      return;
+    }
+    audit(project, 'token.refused', { tokenId: rec.id, by: `token "${rec.name}"`, reason, what: String(what).slice(0, 120) });
+  };
+
+  /** The JSON export of a scan: findings (with triage marks), the authorization record and the limits. */
+  const reportJson = (raw) => {
+    const p = data.projects[raw.projectId];
+    const s = withTriage(p, raw);
+    return {
+      generatedAt: nowIso(),
+      project: { id: p.id, name: p.name },
+      authorization: s.authorizationSnapshot ? { ...s.authorizationSnapshot, verificationToken: undefined } : null,
+      controls: s.controlsSnapshot,
+      target: s.targetSnapshot,
+      scan: { ...s, log: undefined, authorizationSnapshot: undefined, controlsSnapshot: undefined },
+      limitations: LIMITATIONS,
+      authLimitations: AUTH_LIMITATIONS,
+    };
+  };
+  /** What a CI client needs to know about a scan: status, findings and comparison. No request log, no authorization record. */
+  const tokenScanView = (raw) => {
+    const p = data.projects[raw.projectId];
+    const s = withTriage(p, raw);
+    return {
+      id: s.id, projectId: s.projectId, status: s.status, paused: !!running.get(s.id)?.paused,
+      createdAt: s.createdAt, startedAt: s.startedAt, finishedAt: s.finishedAt, requestsSent: s.requestsSent, writesSent: s.writesSent || 0,
+      previousScanId: s.previousScanId, startedBy: { tokenId: s.startedBy?.tokenId, tokenName: s.startedBy?.tokenName },
+      checks: s.checks, findings: s.findings, comparison: s.comparison, stopReason: s.stopReason, error: s.error, problems: s.problems,
+      project: { id: p.id, name: p.name, maxRequests: (s.controlsSnapshot || p.controls)?.maxRequests },
+    };
   };
 
   // ----- retention sweep -----
@@ -417,6 +501,10 @@ export function createApp({ config, log = console } = {}) {
     }
     for (const [h, s] of Object.entries(data.sessions)) {
       if (s.expiresAt ? now > new Date(s.expiresAt) : now - new Date(s.createdAt) > ABSOLUTE_SESSION_MS) { delete data.sessions[h]; changed = true; }
+    }
+    // A scan token is kept a week after it ends, so the owner's list still explains why it stopped working.
+    for (const [h, t] of Object.entries(data.scanTokens)) {
+      if (now - new Date(t.revokedAt || t.expiresAt) > 7 * 86400_000) { delete data.scanTokens[h]; changed = true; }
     }
     // Scans stop when the access of whoever started them ends.
     for (const id of running.keys()) {
@@ -899,6 +987,7 @@ export function createApp({ config, log = console } = {}) {
         confirmedAt: selfAuthorized ? nowIso() : null,
         confirmedVia: selfAuthorized ? 'recorded by the authorizer’s own verified account' : null,
       };
+      endProjectTokens(p, 'authorization replaced', user.email); // a token only ever acts under the authorization it was made for
       audit(p, 'authorization.recorded', { authorizationId: p.authorization.id, by: user.email, authorizer: authorizerEmail, hosts: allowedHosts, expiresAt });
       if (selfAuthorized) {
         audit(p, 'undertaking.accepted', { authorizationId: p.authorization.id, version: UNDERTAKING_VERSION, by: authorizerEmail });
@@ -928,6 +1017,7 @@ export function createApp({ config, log = console } = {}) {
       p.authorization.revokedAt = nowIso();
       revokeTokens((t) => t.type === 'authconfirm' && t.projectId === p.id);
       for (const id of runningScansFor(p.id)) Object.assign(running.get(id), { stopReason: 'Authorization was revoked.', userStopped: true });
+      endProjectTokens(p, 'authorization revoked', user.email);
       audit(p, 'authorization.revoked', { authorizationId: p.authorization.id, by: user.email });
       purgeCredentials(p, 'authorization revoked');
       store.saveNow();
@@ -1077,9 +1167,73 @@ export function createApp({ config, log = console } = {}) {
       return scanSummary(await startScan(p, user, body.previousScanId));
     }, { verified: true }],
     ['GET', /^\/api\/projects\/(\w+)\/audit$/, async ({ m, user }) => getProject(m[1], user).audit],
+    // Any member who can run scans may triage. Marks never hide a finding; they are attached to it in every view.
+    ['PUT', /^\/api\/projects\/(\w+)\/triage$/, async ({ m, body, user }) => {
+      const p = getProject(m[1], user);
+      const keys = new Set(Object.values(data.scans).filter((s) => s.projectId === p.id).flatMap((s) => s.findings.map((f) => f.key)));
+      let mark;
+      try {
+        mark = setTriage(p, body, { keys, user });
+      } catch (err) {
+        if (err instanceof TriageError) throw bad(err.message);
+        throw err;
+      }
+      audit(p, 'finding.triage', { key: body.key, state: mark ? mark.state : 'open', by: user.email, expiresAt: mark?.expiresAt || undefined });
+      store.save();
+      return { ok: true, triage: mark };
+    }, { verified: true, limit: 4096 }],
+
+    // Scan tokens for CI. Only the project owner manages them. The token is returned once and kept only as a hash.
+    ['GET', /^\/api\/projects\/(\w+)\/tokens$/, async ({ m, user }) => {
+      const p = getProject(m[1], user);
+      ownerOnly(p, user);
+      return tokensOf(p.id).map(tokenView).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    }],
+    ['POST', /^\/api\/projects\/(\w+)\/tokens$/, async ({ m, body, user }) => {
+      const p = getProject(m[1], user);
+      ownerOnly(p, user);
+      // A fresh sign-in: the password again. Only wrong answers count toward the limit, per account.
+      const pwKey = `tokenpw:${user.id}`;
+      if (limiter.blocked(pwKey, 10)) throw new HttpError(429, 'Too many wrong passwords. Try again in 15 minutes.', { retryAfter: 900 });
+      if (typeof body.password !== 'string' || !verifyPassword(body.password, user.passwordHash)) {
+        limiter.hit(pwKey, 10, 15 * 60_000);
+        throw new HttpError(403, 'Your password is not correct.');
+      }
+      const name = typeof body.name === 'string' ? body.name.trim() : '';
+      if (!name || name.length > TOKEN_NAME_MAX) throw bad(`Give the token a name of 1 to ${TOKEN_NAME_MAX} characters.`);
+      let days;
+      try {
+        days = parseDays(body.days);
+      } catch (err) {
+        throw bad(err.message);
+      }
+      const a = p.authorization;
+      if (!a || a.revokedAt || !a.confirmedAt || new Date(a.expiresAt) <= new Date()) throw new HttpError(422, 'A scan token needs an active, confirmed authorization. Record or confirm one first.');
+      if (liveTokens(p.id).length >= TOKEN_MAX_LIVE_PER_PROJECT) throw new HttpError(409, `This project already has ${TOKEN_MAX_LIVE_PER_PROJECT} live scan tokens. Revoke one first.`);
+      const wanted = Date.now() + days * 86400_000;
+      const limit = new Date(a.expiresAt).getTime();
+      const expiresAt = new Date(Math.min(wanted, limit)).toISOString();
+      const token = newScanToken(p.id);
+      const rec = { id: newId('stk'), projectId: p.id, authorizationId: a.id, name, createdBy: user.id, createdAt: nowIso(), expiresAt, lastUsedAt: null, revokedAt: null };
+      data.scanTokens[sha256(token)] = rec;
+      audit(p, 'token.created', { tokenId: rec.id, name, by: user.email, expiresAt });
+      store.saveNow();
+      return { token, id: rec.id, name, expiresAt, limitedByAuthorization: wanted > limit };
+    }, { verified: true, limit: 4096 }],
+    // Revoking is always possible (no verified-email requirement) and takes effect on the next request.
+    ['DELETE', /^\/api\/projects\/(\w+)\/tokens\/(\w+)$/, async ({ m, user }) => {
+      const p = getProject(m[1], user);
+      ownerOnly(p, user);
+      const rec = tokensOf(p.id).find((t) => t.id === m[2] && !t.revokedAt);
+      if (!rec) throw notFound('No live scan token with that id');
+      endToken(p, rec, 'revoked by the owner', user.email);
+      store.saveNow();
+      return { ok: true };
+    }],
 
     ['GET', /^\/api\/scans\/(\w+)$/, async ({ m, user }) => {
-      const s = getScan(m[1], user);
+      const raw = getScan(m[1], user);
+      const s = withTriage(data.projects[raw.projectId], raw);
       const ctl = running.get(s.id);
       return { ...s, log: s.log.slice(-300), paused: !!ctl?.paused, project: { id: s.projectId, name: data.projects[s.projectId]?.name, maxRequests: (s.controlsSnapshot || data.projects[s.projectId]?.controls)?.maxRequests } };
     }],
@@ -1106,26 +1260,127 @@ export function createApp({ config, log = console } = {}) {
       return scanSummary(await startScan(getProject(s.projectId, user), user, s.id));
     }, { verified: true }],
     ['GET', /^\/api\/scans\/(\w+)\/report\.json$/, async ({ res, m, user }) => {
-      const s = getScan(m[1], user);
-      const p = data.projects[s.projectId];
-      res.setHeader('content-disposition', `attachment; filename="breakapi-${s.id}.json"`);
-      return {
-        generatedAt: nowIso(),
-        project: { id: p.id, name: p.name },
-        authorization: s.authorizationSnapshot ? { ...s.authorizationSnapshot, verificationToken: undefined } : null,
-        controls: s.controlsSnapshot,
-        target: s.targetSnapshot,
-        scan: { ...s, log: undefined, authorizationSnapshot: undefined, controlsSnapshot: undefined },
-        limitations: LIMITATIONS,
-        authLimitations: AUTH_LIMITATIONS,
-      };
+      const raw = getScan(m[1], user);
+      res.setHeader('content-disposition', `attachment; filename="breakapi-${raw.id}.json"`);
+      return reportJson(raw);
     }],
     ['GET', /^\/api\/scans\/(\w+)\/report\.sarif$/, async ({ res, m, user }) => {
       const s = getScan(m[1], user);
+      const p = data.projects[s.projectId];
       res.setHeader('content-disposition', `attachment; filename="breakapi-${s.id}.sarif"`);
-      return toSarif(data.projects[s.projectId], s);
+      return toSarif(p, withTriage(p, s));
     }],
   ];
+
+  // ----- what a scan token may do: this list, and nothing else. Each handler checks the project itself. -----
+  // A token never goes through `routes`, `getProject` or `memberRole`, so it cannot borrow its creator's
+  // membership of any other project.
+  const tokenProject = (rec, projectId, what) => {
+    if (projectId !== rec.projectId) {
+      tokenRefusal(data.projects[rec.projectId], rec, 'another project', what);
+      throw notFound('Project not found');
+    }
+    return data.projects[rec.projectId];
+  };
+  const tokenScan = (rec, scanId, what) => {
+    const s = data.scans[scanId];
+    if (!s || s.projectId !== rec.projectId) {
+      if (s) tokenRefusal(data.projects[rec.projectId], rec, 'a scan of another project', what);
+      throw notFound('Scan not found');
+    }
+    return s;
+  };
+  const tokenRoutes = [
+    ['POST', /^\/api\/projects\/(\w+)\/scans$/, async ({ m, body, rec, project }) => {
+      tokenProject(rec, m[1], `POST /api/projects/${m[1]}/scans`);
+      // Attempts count, refused or not: each one can cost a verification request to the target.
+      const starts = limiter.hit(`tokstarts:${rec.id}`, TOKEN_SCAN_STARTS_PER_HOUR, 3600_000);
+      if (!starts.ok) throw new HttpError(429, `This token is limited to ${TOKEN_SCAN_STARTS_PER_HOUR} scan starts an hour. Try again in ${Math.ceil(starts.retryAfter / 60)} minute(s).`, { retryAfter: starts.retryAfter });
+      let previousScanId;
+      if (body.previousScanId !== undefined) {
+        const prev = typeof body.previousScanId === 'string' ? data.scans[body.previousScanId] : null;
+        if (!prev || prev.projectId !== project.id) throw bad('previousScanId must be a scan of this project.');
+        previousScanId = prev.id;
+      }
+      let scan;
+      try {
+        scan = await startScan(project, data.users[rec.createdBy], previousScanId, { tokenId: rec.id, tokenName: rec.name });
+      } catch (err) {
+        if (err instanceof HttpError) tokenAudit(project, rec, 'scan.start_refused', { reason: String(err.message).slice(0, 200) });
+        throw err;
+      }
+      tokenAudit(project, rec, 'scan.start', { scanId: scan.id });
+      store.save();
+      return scanSummary(scan);
+    }],
+    ['GET', /^\/api\/scans\/(\w+)$/, async ({ m, rec, project }) => {
+      const raw = tokenScan(rec, m[1], `GET /api/scans/${m[1]}`);
+      tokenAudit(project, rec, 'scan.status', { scanId: raw.id }, { fold: true });
+      return tokenScanView(raw);
+    }],
+    ['GET', /^\/api\/scans\/(\w+)\/report\.json$/, async ({ res, m, rec, project }) => {
+      const raw = tokenScan(rec, m[1], `GET /api/scans/${m[1]}/report.json`);
+      tokenAudit(project, rec, 'report.json', { scanId: raw.id }, { fold: true });
+      res.setHeader('content-disposition', `attachment; filename="breakapi-${raw.id}.json"`);
+      return reportJson(raw);
+    }],
+    ['GET', /^\/api\/scans\/(\w+)\/report\.sarif$/, async ({ res, m, rec, project }) => {
+      const raw = tokenScan(rec, m[1], `GET /api/scans/${m[1]}/report.sarif`);
+      tokenAudit(project, rec, 'report.sarif', { scanId: raw.id }, { fold: true });
+      res.setHeader('content-disposition', `attachment; filename="breakapi-${raw.id}.sarif"`);
+      return toSarif(project, withTriage(project, raw));
+    }],
+    // Only scans this token started: a person's scan, or another token's, is not its to stop.
+    ['POST', /^\/api\/scans\/(\w+)\/stop$/, async ({ m, rec, project }) => {
+      const s = tokenScan(rec, m[1], `POST /api/scans/${m[1]}/stop`);
+      if (s.startedBy?.tokenId !== rec.id) {
+        tokenRefusal(project, rec, 'it can only stop scans it started', `POST /api/scans/${s.id}/stop`);
+        throw new HttpError(403, 'This token can only stop scans it started.');
+      }
+      const ctl = running.get(s.id);
+      if (!ctl) throw new HttpError(409, 'Scan is not running.');
+      Object.assign(ctl, { stopReason: `Stopped by token "${rec.name}".`, userStopped: true });
+      tokenAudit(project, rec, 'scan.stop', { scanId: s.id });
+      store.save();
+      return { ok: true };
+    }],
+  ];
+
+  /** A request carrying `Authorization: Bearer bapi_…`. Writes its own response; errors are thrown for the caller. */
+  const tokenRequest = async (req, res, url, raw, setActor) => {
+    const rec = looksLikeScanToken(raw) ? data.scanTokens[sha256(raw)] : null;
+    if (!rec) {
+      // Unknown and malformed look the same, and repeated guesses from one address are slowed down.
+      rate(req, 'tokenfail', TOKEN_FAILURES_PER_15_MIN, 15 * 60_000);
+      throw new HttpError(401, 'Invalid token.');
+    }
+    setActor(`token:${rec.id}`);
+    const calls = limiter.hit(`tokcalls:${rec.id}`, TOKEN_CALLS_PER_MINUTE, 60_000);
+    if (!calls.ok) throw new HttpError(429, `This token is limited to ${TOKEN_CALLS_PER_MINUTE} requests a minute. Try again in ${calls.retryAfter} seconds.`, { retryAfter: calls.retryAfter });
+    const project = data.projects[rec.projectId];
+    const problem = tokenProblem(rec, tokenCtx(rec));
+    const what = `${req.method} ${url.pathname}`;
+    if (problem) {
+      tokenRefusal(project, rec, problem, what);
+      throw new HttpError(401, `This token cannot be used: ${problem}.`);
+    }
+    rec.lastUsedAt = nowIso();
+    store.save();
+    for (const [method, re, handler] of tokenRoutes) {
+      if (req.method !== method) continue;
+      const m = url.pathname.match(re);
+      if (!m) continue;
+      const body = method === 'GET' ? {} : await readBody(req, 4096);
+      const result = await handler({ req, res, m, body, rec, project });
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify(result));
+    }
+    if (routes.some(([method, re]) => req.method === method && re.test(url.pathname))) {
+      tokenRefusal(project, rec, 'not allowed for a scan token', what);
+      throw new HttpError(403, 'A scan token can only start, read and stop scans of its own project.');
+    }
+    throw notFound();
+  };
 
   const sameOrigin = (req) => {
     const origin = req.headers.origin;
@@ -1173,6 +1428,10 @@ export function createApp({ config, log = console } = {}) {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
         return res.end(renderReport(r.project, r.scan));
       }
+      // A scan token (Authorization: Bearer bapi_…) is handled apart from sessions, and wins over a cookie.
+      // Any other Authorization value is not ours and is ignored, as before.
+      const bearerToken = /^Bearer\s+(bapi_\S+)$/i.exec(req.headers.authorization || '')?.[1];
+      if (bearerToken) return await tokenRequest(req, res, url, bearerToken, (id) => { userId = id; });
       if (req.method === 'GET' && (m = url.pathname.match(/^\/reports\/(\w+)$/))) {
         const s = sessionFor(req);
         if (!s) {
@@ -1181,8 +1440,9 @@ export function createApp({ config, log = console } = {}) {
         }
         userId = s.user.id;
         const scan = getScan(m[1], s.user);
+        const project = data.projects[scan.projectId];
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-        return res.end(renderReport(data.projects[scan.projectId], scan));
+        return res.end(renderReport(project, withTriage(project, scan)));
       }
       for (const [method, re, handler, opts = {}] of routes) {
         if (req.method !== method || !(m = url.pathname.match(re))) continue;

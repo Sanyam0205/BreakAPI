@@ -21,7 +21,7 @@ breakAPI checks APIs you own, or are authorized to test, for common security wea
 - [Running on your own server](#running-on-your-own-server)
 - [Configuration](#configuration)
 - [How a scan stays safe](#how-a-scan-stays-safe)
-- [Checks](#checks) · [Inputs](#inputs) · [Limitations](#limitations)
+- [Checks](#checks) · [Outputs](#outputs) · [Scan tokens and CI](#scan-tokens-and-ci) · [Inputs](#inputs) · [Limitations](#limitations)
 - [Security](#security) · [Layout](#layout)
 
 ## Two ways to use it
@@ -42,6 +42,7 @@ npm start            # breakAPI on http://127.0.0.1:7300; prints a one-time setu
 npm run demo         # optional: a deliberately vulnerable API on http://localhost:4010
 npm test             # the test suite
 npm run admin -- list-users   # operator CLI: create-admin, reset-password, list-users, gen-key
+npm run scan -- --url … --project …   # CI client: start a scan with a scan token, exit non-zero on findings (see "Scan tokens and CI")
 ```
 
 Open the printed URL and choose **Try the demo lab**, or choose **Admin login**, paste the setup token and create the first administrator. Issue accounts for other people from **Admin**. In development, emails (password reset, authorizer confirmations) are written to `data/outbox/` instead of being sent.
@@ -69,14 +70,17 @@ The lab never takes a target from a visitor: a request can only name an example 
   | Planted flaw | Found by |
   | --- | --- |
   | Permissive CORS with credentials | Configuration |
-  | Published API specification | Exposure |
-  | Guessable JWT signing key; unsigned (`alg=none`) tokens | Authentication |
+  | Published API specification; a `.env` file served | Exposure |
+  | Guessable JWT signing key; unsigned (`alg=none`) tokens; tokens that never expire; a route that skips sign-in | Authentication |
   | Documents readable across tenants (BOLA); admin routes open to every user (BFLA) | Authorization |
-  | SQL error from the search string | Input handling |
+  | SQL error from the search string; the search string echoed into HTML | Input handling |
+  | No rate limit (no `RateLimit-*` headers, never 429) | Rate limiting |
+  | Stack traces on bad input | Passive analysis (and Input handling, for the server error) |
+  | Password hashes in user records | Passive analysis |
 
-  After the scan, a **planted vs detected** table shows what breakAPI found, missed, or reported when the flaw was patched (a false alarm). Change the flaws and **retest** the same sandbox to see findings move from open to fixed. Every record in a sandbox is fictional, and every flaw is simulated in code: there is no database and no outbound call.
+  Every read-only test category runs (configuration, exposure, authentication, authorization, input handling, rate limiting, plus passive analysis), not only the ones the catalog covers, so a false alarm anywhere is shown. After the scan, a **planted vs detected** table shows what breakAPI found, missed, or reported when the flaw was patched (a false alarm), and lists any finding no catalog entry explains. Change the flaws and **retest** the same sandbox to see findings move from open to fixed. Every record in a sandbox is fictional, and every flaw is simulated in code: there is no database and no outbound call.
 
-The playground is on when breakAPI can reach a sim. Either run the sim as its own app and set `BREAKAPI_SIM_URL` and `BREAKAPI_SIM_CONTROL_KEY`, or clone the `breakapi-sim` repository into a folder and set `BREAKAPI_SIM_EMBED_DIR` to run it inside the same process. Without either, the lab shows only the examples.
+The playground is on when breakAPI can reach a sim. Either run the sim as its own app and set `BREAKAPI_SIM_URL` and `BREAKAPI_SIM_CONTROL_KEY`, or clone the `breakapi-sim` repository into a folder and set `BREAKAPI_SIM_EMBED_DIR` to run it inside the same process (on a laptop that is enough; a hosted server also needs `BREAKAPI_SIM_PUBLIC_URL`, the address the scanner reaches it on). Without either, the lab shows only the examples. The sim's catalog version must be one this breakAPI supports (`SUPPORTED_CATALOG_VERSIONS` in `src/simclient.js`); otherwise the playground stays off and the lab page says which versions differ.
 
 ## Deploying
 
@@ -129,6 +133,8 @@ Run breakAPI under a process manager (systemd, pm2 or similar) so it restarts on
 
 To use the simulation playground, run the `breakapi-sim` app elsewhere and set `BREAKAPI_SIM_URL` and `BREAKAPI_SIM_CONTROL_KEY` in `.env`.
 
+Locally, with the sim already running on its own port (for example `http://127.0.0.1:4020`): put `BREAKAPI_SIM_URL=http://127.0.0.1:4020`, the sim's `SIM_CONTROL_KEY` as `BREAKAPI_SIM_CONTROL_KEY`, and `BREAKAPI_ALLOW_LOCAL_TARGETS=true` (plain http to a local sim needs it) in `.env`, then start with `node --env-file=.env src/main.js`. `npm start` does not read `.env`. If you start the sim without `SIM_CONTROL_KEY` it prints a one-off key that changes on every restart, so set `SIM_CONTROL_KEY` for the sim to keep `.env` valid.
+
 ### Users and recovery
 
 - **Issue accounts:** Admin → *Issue a user account*. You get a password and setup token to share privately, shown once. The user needs both at every sign-in. Access lasts 30 days at most and **ends when the app restarts**, so plan upgrades and tell users; *Issue again* gives them new details and a new 30 days.
@@ -175,7 +181,7 @@ Everything is an environment variable; `.env.example` lists them with comments.
 | `BREAKAPI_LAB` | `true` | The public demo lab. `false` removes it |
 | `BREAKAPI_LAB_DAILY_RUNS` | `300` | Server-wide cap on lab runs per UTC day |
 | `BREAKAPI_SIM_URL`, `BREAKAPI_SIM_CONTROL_KEY` | none | A separately hosted simulation. Set both or neither; https only when hosted |
-| `BREAKAPI_SIM_EMBED_DIR`, `BREAKAPI_SIM_PUBLIC_URL` | none | A simulation checkout run inside this process, and the address the scanner reaches this server on |
+| `BREAKAPI_SIM_EMBED_DIR`, `BREAKAPI_SIM_PUBLIC_URL` | none; the public URL defaults to `BREAKAPI_PUBLIC_URL`, or on a laptop (not hosted, bound to loopback) to `http://127.0.0.1:<PORT>` | A simulation checkout run inside this process, and the address the scanner reaches this server on. Hosted servers refuse to start with an embedded sim and no public URL |
 | `BREAKAPI_MAX_CONCURRENT_SCANS` | `4` | Server-wide cap on running scans |
 | `BREAKAPI_SESSION_HOURS` | `12` | Admin idle timeout. Admin sessions also end 7 days after sign-in |
 | `SMTP_*`, `BREAKAPI_MAIL_FROM` | none | Outbound email; required in production |
@@ -211,7 +217,7 @@ All network traffic goes through one guarded client ([src/client.js](src/client.
 | Identity & accounts *(synthetic writes)* | A session issued before email verification, case-variant duplicate emails, trivially weak passwords, login responses that reveal whether an account exists; session cookie flags |
 | Business logic *(synthetic writes)* | Negative or unbounded quantities, client-controlled prices and amounts, identical requests creating duplicates (bounded and sequential: no race-condition flooding) |
 | Rate limiting | A bounded burst against an auth-like or authenticated endpoint, looking for HTTP 429 or rate-limit headers |
-| Passive | Stack traces or debug output; cookie flags; data-quality indicators in responses already fetched (malformed emails, implausible ages and dates, negative counts, `updatedAt` before `createdAt`): low-confidence, for human review |
+| Passive | Stack traces or debug output; cookie flags; sensitive fields in JSON responses (passwords, password hashes, API and private keys, secrets, SSNs) with a non-empty value, high confidence when the value looks like a hash or key and low otherwise, the value masked in every stored finding; data-quality indicators in responses already fetched (malformed emails, implausible ages and dates, negative counts, `updatedAt` before `createdAt`): low-confidence, for human review. Sends no requests of its own |
 
 You can fix a finding and rerun the scan: the retest reports each previous finding as fixed, still open or new. Previous findings whose check did not complete in the retest are listed as *not re-verified*. If one check throws an unexpected error it is marked *failed* (with the error in the scan log) and the remaining checks still run, so the scan still completes.
 
@@ -221,7 +227,32 @@ You can fix a finding and rerun the scan: the retest reports each previous findi
 - **JSON** (`/api/scans/<id>/report.json`): the scan, findings with evidence, authorization snapshot, controls and limitations, for diffing or scripts.
 - **SARIF 2.1.0** (`/api/scans/<id>/report.sarif`): findings as results (severity mapped to `error`/`warning`/`note`, plus a `security-severity` score) for tools that read SARIF, including GitHub code scanning. Locations are logical (the endpoint), not source files, and evidence bodies are left out; the limitations travel in the run properties.
 
-All three need a signed-in project member (others get 404), and none contains stored credentials. An export with no findings is not proof the API is secure.
+**Triage.** Any project member who can run scans can mark a finding as a *false positive* or an *accepted risk*, with a required reason and an optional reopen date (`PUT /api/projects/<id>/triage`, from the finding's TRIAGE section). The mark records who and when, is audited, and follows the finding (by its key) into later retests; after its reopen date the finding counts as open again. A triaged finding is never hidden: it stays in the list, the HTML report and the JSON export with its mark, and in SARIF as a result with a `suppressions` entry (`kind: external`, `status: accepted`, the reason as justification).
+
+All three need a signed-in project member (others get 404) or a scan token for that project, and none contains stored credentials. An export with no findings is not proof the API is secure.
+
+## Scan tokens and CI
+
+To scan on every release without a browser, the project **owner** creates a **scan token** in the project's **Settings** (it asks for their password again). The token is shown once, kept only as a hash, lasts 30 days by default and 90 at most, and never outlives the authorization it was made for. A project holds at most 5 live tokens.
+
+A token belongs to one project and can only start a scan of it, read a scan and its JSON and SARIF exports, and stop a scan *it* started. It cannot record or change an authorization, scope, target, accounts or controls, and every scan it starts goes through the same consent checks, request budgets and hard ceilings as a person's. It stops working the moment it is revoked or expires, when its authorization is revoked or replaced (make a new token), when its creator is disabled or stops being the owner, and when the project is deleted. Revoking also stops a scan it started. Each token is limited to 10 scan starts an hour and 120 requests a minute (fixed in `src/scantokens.js`, not settings), and every use is in the project's audit log. See [SECURITY.md](SECURITY.md) for the full model and its residual risks.
+
+`npm run scan` is the client. It needs a checkout of this repo (no dependencies to install) and reads the token only from the environment, so it stays out of shell history and CI logs:
+
+```bash
+BREAKAPI_SCAN_TOKEN=bapi_… npm run scan -- --url https://breakapi.example.com --project prj_… --fail-on high --sarif breakapi.sarif
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--url`, or `BREAKAPI_URL` | The server. Must be `https://` (plain `http://` only for localhost); redirects are never followed |
+| `--project` | The project id (shown in the project header) |
+| `--fail-on` | Lowest severity that fails the build: `critical`, `high` (default), `medium`, `low` or `info` |
+| `--sarif <file>` | Also write the SARIF export |
+| `--previous <scan id>` | Compare with an earlier scan of the same project (a retest) |
+| `--timeout-minutes` | Stop the scan and give up after this long (default 30, at most 240) |
+
+Exit code **0**: the scan completed and no untriaged finding is at or above `--fail-on`. **1**: it completed and there is one. **2**: anything else (the scan was blocked, halted, stopped or failed, the token or server refused, the server was unreachable, or an option was wrong). A scan that did not complete is never a pass. Findings marked as false positive or accepted risk are not counted but stay in the SARIF as suppressions. An interrupted run (Ctrl-C, a cancelled CI job) asks the server to stop its scan. In a CI job, store the token as a secret (for example `BREAKAPI_SCAN_TOKEN: ${{ secrets.BREAKAPI_SCAN_TOKEN }}`), never in the repository. A clean run is not proof the API is secure.
 
 ## Inputs
 
@@ -272,12 +303,15 @@ src/checks/*.js     one module per check category
 src/importers.js    OpenAPI / Postman / manual import
 src/report.js       printable HTML report
 src/sarif.js        SARIF 2.1.0 export
+src/triage.js       finding triage marks (false positive / accepted risk) and how they attach to findings
+src/scantokens.js   scan tokens for CI: format, limits and the validity rules
+src/cli-scan.js     `npm run scan`: the CI client (start a scan with a token, write SARIF, exit code)
 public/             single-page UI (no build step), self-hosted JetBrains Mono
 demo/               deliberately vulnerable practice API and its spec; the lab binds it to loopback only
 deploy/             Netlify build script
 docs/               guides (examples, deployment) and working notes (STATUS, history, decisions, plans)
 testdata/           specs, collections, token + seed scripts
-test/               end-to-end (incl. safety controls), account, access, netguard, client, importer, store, lab and simulation-contract tests
+test/               end-to-end (incl. safety controls), account, access, netguard, client, importer, store, lab, simulation-contract, scan-token and CI-client tests
 ```
 
 The simulation backend lives in its own repository, **breakapi-sim**. `npm test` includes contract tests that run breakAPI's scanner against it when it is checked out next to this repo (`../breakAPI-sim`, or the folder in `BREAKAPI_SIM_DIR`), and skip otherwise.

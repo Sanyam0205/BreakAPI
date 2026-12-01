@@ -46,7 +46,9 @@ export function toSarif(project, scan) {
         message: { text: `${f.title}. ${f.description || ''} Impact: ${f.impact || 'n/a'} Fix: ${f.remediation || 'n/a'}`.trim() },
         locations: [{ logicalLocations: [{ name: f.endpoint, kind: 'resource' }] }],
         partialFingerprints: { 'breakapi/key': f.key },
-        properties: { severity: f.severity, confidence: f.confidence, check: f.check, parameter: f.param },
+        // A triaged finding stays a result; code-scanning tools read the suppression and its reason.
+        ...(f.triage ? { suppressions: [{ kind: 'external', status: 'accepted', justification: f.triage.reason }] } : {}),
+        properties: { severity: f.severity, confidence: f.confidence, check: f.check, parameter: f.param, ...(f.triage ? { triage: f.triage } : {}) },
       })),
       properties: {
         project: project.name,

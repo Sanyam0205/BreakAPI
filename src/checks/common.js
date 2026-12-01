@@ -42,7 +42,8 @@ export function evidence(res, note) {
     requestBody: res.requestBody ? snippet(res.requestBody, 600) : undefined,
     status: res.status,
     responseHeaders: redactHeaders(res.headers),
-    body: snippet(res.body),
+    // Passive analysis sets evidenceBody when the response holds sensitive fields: the same body, masked.
+    body: snippet(res.evidenceBody ?? res.body),
     note,
   };
 }
