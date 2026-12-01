@@ -1359,6 +1359,53 @@ async function scansTab(el, p, rerender) {
   }
 }
 
+/**
+ * The owner's scan-token pane. A token is shown once, right after it is created (`shown`), and is never
+ * available again. A token can only start, read and stop scans of this project; it can't change consent.
+ */
+async function loadScanTokens(p, shown) {
+  const box = document.getElementById('tokens-body');
+  const tokens = await act(() => api('GET', `/api/projects/${p.id}/tokens`));
+  if (!tokens || !box?.isConnected) return;
+  const live = tokens.filter((t) => t.state === 'active').length;
+  box.innerHTML = `
+    ${shown ? `<div class="note ok" role="status"><b>Copy this token now.</b> It is shown once and cannot be shown again; breakAPI keeps only a hash of it. Store it as a secret in your CI, as <code>BREAKAPI_SCAN_TOKEN</code>.
+      <pre class="tokenbox">${esc(shown.token)}</pre>
+      <span class="dim small">Name “${esc(shown.name)}” · expires ${esc(fmtDate(shown.expiresAt))}${shown.limitedByAuthorization ? ' (limited by the authorization’s end date)' : ''}</span></div>` : ''}
+    ${tokens.length ? `<div class="table-wrap"><table>
+      <thead><tr><th>Name</th><th>State</th><th>Expires</th><th>Last used</th><th></th></tr></thead>
+      <tbody>${tokens.map((t) => `<tr>
+        <td>${esc(t.name)}</td>
+        <td>${esc(t.state)}${t.problem ? ` <span class="dim">· ${esc(t.problem)}</span>` : ''}</td>
+        <td>${esc(fmtDate(t.expiresAt))}</td>
+        <td>${t.lastUsedAt ? esc(fmtDate(t.lastUsedAt)) : 'never'}</td>
+        <td>${t.state === 'active' || t.state === 'inactive' ? `<button class="btn danger sm" data-revoke-token="${esc(t.id)}" type="button">Revoke</button>` : ''}</td>
+      </tr>`).join('')}</tbody></table></div>` : '<p class="dim">No tokens yet.</p>'}
+    <form id="token-form" novalidate>
+      <div class="grid2">
+        <div class="field"><label for="tk-name">Name <span class="hint">required, e.g. the pipeline</span></label><input id="tk-name" name="name" maxlength="60" autocomplete="off"></div>
+        <div class="field"><label for="tk-days">Lasts <span class="hint">days, 1 to 90, default 30</span></label><input id="tk-days" name="days" type="number" min="1" max="90" placeholder="30"></div>
+      </div>
+      <div class="field"><label for="tk-pw">Your password <span class="hint">asked again for this</span></label><input id="tk-pw" name="password" type="password" autocomplete="current-password"></div>
+      <div class="cmd"><button class="btn sm" type="submit"${live >= 5 ? ' disabled' : ''}>Create token</button>${live >= 5 ? '<span class="dim small">5 live tokens is the most; revoke one first.</span>' : ''}</div>
+    </form>
+    <p class="help">A token can start, read and stop scans of this project, nothing else: it can't change the authorization, scope, target, accounts or controls, and it stops working when you revoke it, when it expires, or when this project’s authorization is revoked or replaced (then make a new token). Run it with <code>npm run scan -- --url … --project ${esc(p.id)}</code>. At most 10 scan starts an hour and 120 requests a minute per token. Every use is in the audit log.</p>`;
+  onSubmit(document.getElementById('token-form'), async (v, btn) => {
+    const body = { name: v.name, password: v.password, ...(v.days ? { days: Number(v.days) } : {}) };
+    const made = await act(() => api('POST', `/api/projects/${p.id}/tokens`, body), null, btn);
+    if (made) loadScanTokens(p, made);
+  });
+  // The pane is re-rendered into the same element, so the listener is added once (not on every render).
+  if (box.dataset.wired) return;
+  box.dataset.wired = '1';
+  box.addEventListener('click', async (e) => {
+    const id = e.target.closest('[data-revoke-token]')?.dataset.revokeToken;
+    if (!id) return;
+    if (!await confirmDialog('Revoke this token? It stops working at once, and a scan it started stops too.', 'Revoke')) return;
+    if (await act(() => api('DELETE', `/api/projects/${p.id}/tokens/${id}`), 'Token revoked', e.target.closest('button'))) loadScanTokens(p, null);
+  });
+}
+
 function teamTab(el, p, rerender) {
   const owner = p.myRole === 'owner';
   el.innerHTML = `
@@ -1378,9 +1425,12 @@ function teamTab(el, p, rerender) {
         <form id="member-form" class="cmd"><label class="ps" for="mem">email=</label><input id="mem" type="email" name="email" required placeholder="teammate@example.com"><button class="btn primary" type="submit">Add member</button></form>
         <span class="help">They must already have a breakAPI account. Members can configure the project and run scans; only the owner can delete it or manage members.</span>
       </div></section>
+    <section class="pane"><div class="pane-title"><h2>Scan tokens for CI</h2><span class="dim">start, read and stop scans of this project from a pipeline</span></div>
+      <div class="pane-body" id="tokens-body"><p class="dim">Loading…</p></div></section>
     <section class="pane danger-zone"><div class="pane-title"><h2>Delete this project</h2></div>
       <div class="pane-body"><p class="dim small">Permanently removes the authorization record, stored credentials, every scan and every report. This cannot be undone.</p>
       <button class="btn danger sm" id="delete-project" type="button">Delete project</button></div></section>` : '<p class="note">Only the owner can add members or delete this project.</p>'}`;
+  if (owner) loadScanTokens(p, null);
   document.getElementById('delete-project')?.addEventListener('click', async (e) => {
     if (!await confirmDialog(`Delete "${p.name}"? This permanently removes its authorization record, credentials, scans and reports.`, 'Delete project')) return;
     if (await act(() => api('DELETE', `/api/projects/${p.id}`), 'Project deleted', e.currentTarget)) location.hash = '#/';
@@ -1408,6 +1458,25 @@ function evidenceBlock(ev) {
   return `<div class="ev">${ev.note ? `<div class="evnote">${esc(ev.note)}</div>` : ''}${ev.request ? `<pre><span class="req">${esc(ev.request)}</span>\n${esc(reqH)}${ev.requestBody ? `\n\n${esc(ev.requestBody)}` : ''}\n\n<span class="status">HTTP ${esc(ev.status)}</span>\n${esc(resH)}\n\n${esc(ev.body || '')}</pre>` : ''}</div>`;
 }
 
+const TRIAGE_LABEL = { 'false-positive': 'false positive', 'accepted-risk': 'accepted risk' };
+
+/** The TRIAGE section: the current mark (if any) and, once the scan has finished, a form to set or clear it. */
+function triageSection(s, f) {
+  const t = f.triage;
+  const mark = t
+    ? `<p><b>${esc(TRIAGE_LABEL[t.state] || t.state)}</b> <span class="dim">· ${esc(t.by)} · ${esc(fmtDate(t.at))}${t.expiresAt ? ` · reopens ${esc(fmtDate(t.expiresAt))}` : ''}</span></p><p>${esc(t.reason)}</p>`
+    : '<p class="dim">Open. If this is a false positive or a risk you accept, mark it with a reason. It stays in the list, the report and the exports either way.</p>';
+  if (ACTIVE.includes(s.status)) return `<section><h3>TRIAGE</h3><div>${mark}</div></section>`;
+  const opt = (v, label) => `<option value="${v}"${t?.state === v ? ' selected' : ''}>${label}</option>`;
+  return `<section><h3>TRIAGE</h3><div>${mark}
+    <form class="triage" data-key="${esc(f.key)}" novalidate>
+      <div class="field"><label for="tri-state">Mark as</label><select id="tri-state" name="state">${opt('false-positive', 'False positive')}${opt('accepted-risk', 'Accepted risk')}</select></div>
+      <div class="field"><label for="tri-reason">Reason <span class="hint">required</span></label><input id="tri-reason" name="reason" maxlength="500" value="${esc(t?.reason || '')}" autocomplete="off"></div>
+      <div class="field"><label for="tri-exp">Reopen on <span class="hint">optional</span></label><input id="tri-exp" name="expiresAt" type="date" value="${esc(t?.expiresAt ? t.expiresAt.slice(0, 10) : '')}"><span class="help">From this date the finding counts as open again.</span></div>
+      <div class="cmd"><button class="btn sm" type="submit">${t ? 'Update mark' : 'Save mark'}</button>${t ? '<button class="btn sm ghost" type="button" data-reopen>Reopen now</button>' : ''}</div>
+    </form></div></section>`;
+}
+
 function manPage(s, f) {
   if (!f) return `<div class="man"><p class="empty">${ACTIVE.includes(s.status) ? 'No findings yet. They appear here as checks complete.' : 'No findings recorded. That is not proof the API is secure — see Limitations in the report.'}</p></div>`;
   const page = `BREAKAPI-${f.check.toUpperCase()}(7)`;
@@ -1419,6 +1488,7 @@ function manPage(s, f) {
     <section><h3>DESCRIPTION</h3><div><p>${esc(f.description)}</p></div></section>
     <section><h3>IMPACT</h3><div><p>${esc(f.impact)}</p></div></section>
     <section><h3>FIX</h3><div><p>${esc(f.remediation)}</p></div></section>
+    ${triageSection(s, f)}
     ${(f.evidence || []).length ? `<section><h3>EVIDENCE</h3><div>${f.evidence.map(evidenceBlock).join('')}</div></section>` : ''}
     <div class="man-foot"><span>${esc(s.id)}</span><span>${esc(fmtDate(f.at))}</span></div>
   </article>`;
@@ -1463,7 +1533,7 @@ async function renderScan(id) {
     <section class="pane scanbar">
       <div class="ident">
         <h1>Scan ${status(s.status)}</h1>
-        <div class="sub">${esc(s.id)} · ${fmtRange(s.startedAt || s.createdAt, s.finishedAt)}${s.previousScanId ? ' · retest' : ''}${s.startedBy ? ` · by ${esc(s.startedBy.email)}` : ''}</div>
+        <div class="sub">${esc(s.id)} · ${fmtRange(s.startedAt || s.createdAt, s.finishedAt)}${s.previousScanId ? ' · retest' : ''}${s.startedBy ? ` · by ${esc(s.startedBy.email)}${s.startedBy.tokenName ? ` via token “${esc(s.startedBy.tokenName)}”` : ''}` : ''}</div>
       </div>
       <div class="meter" aria-label="Progress">
         <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="${max}" aria-valuenow="${s.requestsSent}"><div class="fill" id="fill"></div></div>
@@ -1495,7 +1565,7 @@ async function renderScan(id) {
       <div class="flist">
         <div class="pane-title"><span>Findings · ${shown.length}${openState.filter ? ` of ${s.findings.length}` : ''}</span><span><kbd>j</kbd> <kbd>k</kbd></span></div>
         ${s.findings.length > 5 ? `<div class="filters" role="group" aria-label="Filter by severity"><button type="button" class="chip" data-filter="" aria-pressed="${!openState.filter}">all ${s.findings.length}</button>${SEVERITIES.filter((x) => counts[x]).map((x) => `<button type="button" class="chip c-${x}" data-filter="${x}" aria-pressed="${openState.filter === x}">${SEV_SHORT[x]} ${counts[x]}</button>`).join('')}</div>` : ''}
-        ${shown.length ? `<ol role="listbox" aria-label="Findings">${shown.map((f) => `<li role="none"><button class="fline" type="button" role="option" data-id="${esc(f.id)}" aria-selected="${f.id === openState.selected}">${tag(f.severity)}<span class="ft">${esc(f.title)}</span><span class="fe">${esc(f.endpoint)}${f.param ? ` · ${esc(f.param)}` : ''}${changeOf(f)}</span></button></li>`).join('')}</ol>` : `<p class="empty">${isActive ? 'Checks are running…' : 'Nothing to show.'}</p>`}
+        ${shown.length ? `<ol role="listbox" aria-label="Findings">${shown.map((f) => `<li role="none"><button class="fline" type="button" role="option" data-id="${esc(f.id)}" aria-selected="${f.id === openState.selected}">${tag(f.severity)}<span class="ft">${esc(f.title)}</span><span class="fe">${esc(f.endpoint)}${f.param ? ` · ${esc(f.param)}` : ''}${f.triage ? ` · <span class="tri">${esc(TRIAGE_LABEL[f.triage.state] || f.triage.state)}</span>` : ''}${changeOf(f)}</span></button></li>`).join('')}</ol>` : `<p class="empty">${isActive ? 'Checks are running…' : 'Nothing to show.'}</p>`}
       </div>
       <div id="man">${manPage(s, selected)}</div>
     </div>
@@ -1531,6 +1601,22 @@ async function renderScan(id) {
     document.getElementById(action)?.addEventListener('click', (e) => scanAction(action, e.currentTarget));
   }
   document.getElementById('rerun')?.addEventListener('click', (e) => retest(e.currentTarget));
+  // Delegated on #man: selecting another finding replaces its contents, not the element.
+  const man = document.getElementById('man');
+  const saveTriage = async (form, body, trigger) => {
+    if (await act(() => api('PUT', `/api/projects/${s.projectId}/triage`, { key: form.dataset.key, ...body }), body.state === 'open' ? 'Finding reopened.' : 'Mark saved.', trigger)) renderScan(id);
+  };
+  man.addEventListener('submit', (e) => {
+    const form = e.target.closest('form.triage');
+    if (!form) return;
+    e.preventDefault();
+    const fd = new FormData(form);
+    saveTriage(form, { state: fd.get('state'), reason: fd.get('reason'), expiresAt: fd.get('expiresAt') || undefined }, form.querySelector('[type="submit"]'));
+  });
+  man.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-reopen]');
+    if (btn) saveTriage(btn.closest('form.triage'), { state: 'open' }, btn);
+  });
 
   clearInterval(pollTimer);
   if (isActive) pollTimer = setInterval(() => act(() => renderScan(id)), 1500);

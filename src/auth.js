@@ -60,6 +60,12 @@ export class RateLimiter {
     return { ok: w.count <= limit, retryAfter: Math.ceil((w.resetAt - now) / 1000) };
   }
 
+  /** True when `key` is already at its limit. Counts nothing, so a caller can count only failures. */
+  blocked(key, limit) {
+    const w = this.windows.get(key);
+    return !!w && w.resetAt > Date.now() && w.count >= limit;
+  }
+
   reset(key) {
     this.windows.delete(key);
   }

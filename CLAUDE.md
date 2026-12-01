@@ -80,7 +80,8 @@ Run from the repository root (Node 22+):
 - `npm run demo`: deliberately vulnerable practice API on http://localhost:4010 (local only)
 - `npm test`: full test suite (sim contract tests skip locally unless `../breakAPI-sim` exists or `BREAKAPI_SIM_DIR` is set; CI sets `BREAKAPI_REQUIRE_SIM=1`, so there they fail instead of skipping)
 - `npm run admin -- <create-admin|reset-password|list-users|gen-key>`: operator CLI
-- CI (`.github/workflows/ci.yml`) runs `npm test` on Node 22 and 24 for pushes and pull requests, with `breakapi-sim` checked out into `.sim`.
+- `BREAKAPI_SCAN_TOKEN=bapi_… npm run scan -- --url <https url> --project <id> [--fail-on high] [--sarif f]`: the CI client (scan tokens, see README "Scan tokens and CI"); exit 0 / 1 (findings) / 2 (could not complete or refused)
+- CI (`.github/workflows/ci.yml`) runs `npm test` on Node 22 and 24 for pushes and pull requests, with `breakapi-sim` checked out into `.sim` (branch from the optional repo variable `SIM_REF`; empty means the sim's default branch).
 - `node testdata/seed.mjs --scan`: seed a configured project and start a scan (both servers must be up)
 
 Lint, format and type-check commands: none configured yet. If one is added, record it here.

@@ -9,7 +9,7 @@ import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createApp } from '../src/server.js';
 import { loadConfig } from '../src/config.js';
-import { isSimEntry } from '../src/scope.js';
+import { isSimEntry, ALL_TESTS, WRITE_TESTS } from '../src/scope.js';
 import { sleep } from '../src/util.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -116,6 +116,19 @@ test('hardened sandbox: breakAPI reports nothing, and only reads were sent', { s
   assert.equal(p.seen.deletes, 0);
 });
 
+test('a playground scan runs every read-only category, not only the ones the catalog covers', { skip }, async () => {
+  const readOnly = ALL_TESTS.filter((t) => !WRITE_TESTS.includes(t));
+  const { playground: pg } = (await call(env.base, 'GET', '/api/lab')).body;
+  assert.deepEqual(pg.tests.map((t) => t.id), readOnly);
+  // Hardened is the case that proves it: every read-only check runs to completion and stays silent.
+  const [p] = (await playground(env.app, { preset: 'hardened' })).phases;
+  const status = Object.fromEntries(p.scan.checks.map((c) => [c.id, c.status]));
+  for (const t of readOnly) assert.equal(status[t], 'done', `${t}: ${JSON.stringify(p.scan.checks.find((c) => c.id === t))}`);
+  for (const t of WRITE_TESTS) assert.equal(status[t], 'not authorized', t);
+  assert.equal(p.scan.findings.length, 0, describeFindings(p));
+  assert.deepEqual(p.score.unexplained, []);
+});
+
 test('each vulnerability planted alone is detected, with no false alarms', { skip }, async () => {
   const { playground: pg } = (await call(env.base, 'GET', '/api/lab')).body;
   for (const v of pg.vulns) {
@@ -125,6 +138,8 @@ test('each vulnerability planted alone is detected, with no false alarms', { ski
     assert.equal(row.outcome, 'hit', `${v.id}: ${describeFindings(p)}`);
     assert.equal(p.score.falseAlarms, 0, `${v.id}: ${describeFindings(p)}`);
     assert.deepEqual(p.score.unexplained, [], v.id);
+    // Sensitive response values (the sim's fake bcrypt hashes) never reach stored findings, evidence or the log.
+    assert.ok(!JSON.stringify(p.scan).includes('$2b$10$'), `${v.id}: a password hash was stored`);
   }
 });
 
@@ -172,10 +187,16 @@ test('the report says the target was the simulation', { skip }, async () => {
 
 test('shutting down removes the sandboxes the lab created', { skip }, async () => {
   const e = await startApp();
-  await playground(e.app, { preset: 'hardened' });
-  const before = sim.sandboxes.size();
-  await stopApp(e);
-  assert.equal(sim.sandboxes.size(), before - 1);
+  let stopped = false;
+  try {
+    await playground(e.app, { preset: 'hardened' });
+    const before = sim.sandboxes.size();
+    await stopApp(e);
+    stopped = true;
+    assert.equal(sim.sandboxes.size(), before - 1);
+  } finally {
+    if (!stopped) await stopApp(e); // a failed run must not leave the app's timers holding the test process open
+  }
 });
 
 test('an unreachable or misconfigured sim turns the playground off without leaking the key', { skip }, async () => {
@@ -277,6 +298,7 @@ test('embedded: shutting down removes sandboxes and stops the sim', { skip }, as
     await e.app.shutdown();
     assert.equal((await fetch(`${e.base}/sim/s/${id}/`)).status, 503, 'the embedded sim is gone');
   } finally {
+    await e.app.shutdown(); // idempotent; stops the embedded sim even when an assertion above failed
     e.app.server.close();
     rmSync(e.dataDir, { recursive: true, force: true });
   }

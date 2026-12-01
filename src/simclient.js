@@ -8,6 +8,20 @@ export class SimError extends Error {
   }
 }
 
+// The simulation catalog versions this breakAPI can score (finding titles in `detects` must match its checks).
+// Add a version here only after `test/sim-contract.test.js` passes against a sim serving it.
+// Only the current catalog: '1' has no rate-limit flaw, so a v1 sim false-alarms "No rate limiting observed"
+// on its hardened preset now that the playground runs every read-only category; '2' and '3' lack later flaws.
+export const SUPPORTED_CATALOG_VERSIONS = ['4'];
+
+/** The sim serves a catalog version not in SUPPORTED_CATALOG_VERSIONS. Its message is safe to show visitors. */
+export class CatalogVersionError extends SimError {
+  constructor(version) {
+    const served = typeof version === 'string' ? `"${version.slice(0, 20)}"` : 'no valid version';
+    super(503, `The simulation serves catalog version ${served}, but this breakAPI supports catalog version ${SUPPORTED_CATALOG_VERSIONS.map((v) => `"${v}"`).join(', ')}. Update breakAPI or the simulation so they match.`);
+  }
+}
+
 const CATALOG_TTL_MS = 5 * 60_000;
 const SANDBOX_ID = /^sbx_[A-Za-z0-9_-]{16}$/;
 
@@ -51,7 +65,9 @@ export function createSimClient({ url, key, timeoutMs = 10_000 }) {
     /** The vulnerability catalog and presets, cached for a few minutes. */
     async catalog() {
       if (!catalog || Date.now() - catalogAt > CATALOG_TTL_MS) {
-        catalog = await call('GET', '/catalog', undefined, { timeout: 5000 });
+        const fetched = await call('GET', '/catalog', undefined, { timeout: 5000 });
+        if (typeof fetched?.version !== 'string' || !SUPPORTED_CATALOG_VERSIONS.includes(fetched.version)) throw new CatalogVersionError(fetched?.version);
+        catalog = fetched;
         catalogAt = Date.now();
       }
       return catalog;

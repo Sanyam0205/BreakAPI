@@ -241,6 +241,10 @@ dl.kv dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .fline .ft { font-weight: 600; line-height: 1.4; }
 .fline .fe { grid-column: 2; color: var(--dim); font-size: var(--s-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fline .fe .chg { margin-left: 8px; }
+.fline .fe .tri { color: var(--ink); }
+.man form.triage { margin-top: 12px; max-width: 48ch; }
+.man form.triage .field { margin-bottom: 12px; }
+.tokenbox { margin: 8px 0; user-select: all; }
 .empty { padding: 28px 16px; color: var(--dim); font-size: var(--s-2); }
 
 .man { padding: 20px 28px 28px; min-width: 0; }

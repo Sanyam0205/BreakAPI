@@ -21,9 +21,6 @@ export function resolvePlayground(catalog, input = {}) {
   return [...new Set(ids)].sort();
 }
 
-/** Every test category the catalog covers. A playground scan always runs all of them, so false alarms show. */
-export const catalogTests = (catalog) => [...new Set(catalog.vulns.map((v) => v.test))];
-
 const matches = (finding, d) => finding.title === d.title && (!d.endpoint || finding.endpoint === d.endpoint);
 
 /**
@@ -32,7 +29,8 @@ const matches = (finding, d) => finding.title === d.title && (!d.endpoint || fin
  */
 export function scoreRun(catalog, { planted, findings, tests }) {
   const on = new Set(planted);
-  const rows = catalog.vulns.filter((v) => !tests || tests.includes(v.test)).map((v) => {
+  // Passive analysis runs on every response of every scan, so its entries are always scored.
+  const rows = catalog.vulns.filter((v) => !tests || tests.includes(v.test) || v.test === 'passive').map((v) => {
     const hits = findings.filter((f) => (v.detects || []).some((d) => matches(f, d)));
     const isPlanted = on.has(v.id);
     const detected = hits.length > 0;

@@ -101,7 +101,7 @@ Keep it somewhere safe for the next two steps. Never commit it.
    SIM=https://breakapi-sim--<you>.replit.app
    KEY='<the key from Step 1>'
    curl $SIM/                                                           # {"name":"breakAPI simulation",...}
-   curl -H "Authorization: Bearer $KEY" $SIM/_control/catalog           # the catalog: 7 vulns, 4 presets
+   curl -H "Authorization: Bearer $KEY" $SIM/_control/catalog           # the catalog: version "4", 14 vulns, 5 presets
    curl -H "Authorization: Bearer wrong" $SIM/_control/catalog          # 401: the key is enforced
    ```
 

@@ -5,9 +5,10 @@ import { importSpec } from './importers.js';
 import { createScan, runScan, running } from './scanner.js';
 import { hashUndertaking, UNDERTAKING_VERSION } from './undertaking.js';
 import { randomToken } from './auth.js';
-import { ALL_TESTS, TEST_LABELS } from './scope.js';
+import { ALL_TESTS, WRITE_TESTS, TEST_LABELS } from './scope.js';
 import { nowIso, sleep } from './util.js';
-import { resolvePlayground, catalogTests, scoreRun, LabConfigError } from './labscore.js';
+import { resolvePlayground, scoreRun, LabConfigError } from './labscore.js';
+import { CatalogVersionError } from './simclient.js';
 
 // The demo lab has two kinds of run, and neither takes a target from a visitor:
 //  - examples: fixed scenarios against the built-in demo API, started on a loopback port per run;
@@ -49,7 +50,7 @@ export const EXAMPLES = [
     summary: 'Can someone get in with no token, or with a forged one?',
     what: 'Protected routes that answer without a token, unsigned (alg=none) tokens, and guessable signing keys.',
     how: 'Replays each protected request with no token, then with tampered copies of a test account\'s token.',
-    expect: '9 findings: 2 critical (guessable JWT key, alg=none accepted), 1 high (invoice route with no login) and 6 low data-quality indicators.',
+    expect: '10 findings: 2 critical (guessable JWT key, alg=none accepted), 2 high (invoice route with no login, a password hash in the user record) and 6 low data-quality indicators.',
     accounts: ['alice'],
     phases: [{ label: 'Vulnerable API' }],
   },
@@ -58,7 +59,7 @@ export const EXAMPLES = [
     summary: 'Can one user read another user\'s data, or reach admin functions?',
     what: 'Object-level access between two users, and admin routes reachable by an ordinary account.',
     how: 'Signs in as alice, requests bob\'s records by id, and compares the answer with bob\'s own. Then tries admin routes as alice.',
-    expect: '4 findings: 3 high (2 cross-account reads, 1 admin route) and 1 info (sequential ids).',
+    expect: '5 findings: 4 high (2 cross-account reads, 1 admin route, a password hash in the user record) and 1 info (sequential ids).',
     accounts: ['alice', 'bob'],
     phases: [{ label: 'Vulnerable API' }],
   },
@@ -67,7 +68,7 @@ export const EXAMPLES = [
     summary: 'Does hostile input change how the server behaves?',
     what: 'SQL error messages, stack traces and reflected script tags.',
     how: 'Puts harmless marker strings and quote characters into query parameters and looks for them in the response. Nothing is modified.',
-    expect: '3 findings: 1 high (SQL error on /api/search), 2 medium (stack trace, reflected script on /api/greet).',
+    expect: '4 findings: 2 high (SQL error on /api/search, a password hash in the user record), 2 medium (stack trace, reflected script on /api/greet).',
     accounts: ['alice'],
     phases: [{ label: 'Vulnerable API' }],
   },
@@ -112,7 +113,7 @@ export const EXAMPLES = [
     summary: 'After a fix ships, which findings actually went away?',
     what: 'The comparison between two scans: fixed, still open, and new.',
     how: 'Scans the vulnerable API, then the same API with its main flaws patched, and compares the two.',
-    expect: 'Phase 1 has 23 findings. Phase 2 has 10: the retest shows 13 fixed and 10 still open, because only some flaws were patched.',
+    expect: 'Phase 1 has 24 findings. Phase 2 has 10: the retest shows 14 fixed and 10 still open, because only some flaws were patched.',
     accounts: ['alice', 'bob'],
     phases: [{ label: 'Before the fix' }, { label: 'After the fix', server: { fixed: true } }],
   },
@@ -121,7 +122,7 @@ export const EXAMPLES = [
     summary: 'Every check together, the way a real project would run them.',
     what: 'All nine test categories in one scan, with the report you would hand to a team.',
     how: 'Runs configuration, exposure, authentication, authorization, input, validation, identity, logic and rate-limit checks in order.',
-    expect: '43 findings from about 108 requests, 34 of them writes. Open the report for evidence, impact and a fix for each.',
+    expect: '44 findings from about 108 requests, 34 of them writes. Open the report for evidence, impact and a fix for each.',
     accounts: ['alice', 'bob'],
     phases: [{ label: 'Vulnerable API' }],
   },
@@ -250,6 +251,7 @@ export function createLab({ key, log = console, sim = null, simUrl = '', dailyRu
   const simFailure = (err) => {
     if (err?.status === 400) return { error: 400, message: err.message };
     log.error?.('simulation backend call failed', err);
+    if (err instanceof CatalogVersionError) return { error: 503, message: err.message };
     return { error: 503, message: 'The simulation backend is not available right now. Try again in a moment.' };
   };
 
@@ -326,6 +328,9 @@ export function createLab({ key, log = console, sim = null, simUrl = '', dailyRu
   // ---------- playground: sandboxes on the simulation backend ----------
 
   const sandboxBase = (sandboxId) => `${simBase}/s/${sandboxId}`;
+  // Every read-only category runs, including ones no catalog entry covers, so a false alarm anywhere
+  // shows up as "unexplained" instead of going unseen. Playground projects authorize no writes.
+  const PLAYGROUND_TESTS = ALL_TESTS.filter((t) => !WRITE_TESTS.includes(t));
 
   /** Catalog for the lab page, or why the playground is unavailable. */
   const playground = async () => {
@@ -335,12 +340,13 @@ export function createLab({ key, log = console, sim = null, simUrl = '', dailyRu
       return {
         available: true,
         catalogVersion: c.version,
-        tests: catalogTests(c).map((t) => ({ id: t, label: TEST_LABELS[t] || t })),
+        tests: PLAYGROUND_TESTS.map((t) => ({ id: t, label: TEST_LABELS[t] || t })),
         vulns: c.vulns.map(({ id, test, title, severity, summary, patched }) => ({ id, test, title, severity, summary, patched })),
         presets: c.presets.map(({ id, title, summary, vulns }) => ({ id, title, summary, vulns })),
       };
     } catch (err) {
       log.error?.('simulation catalog unavailable', err);
+      if (err instanceof CatalogVersionError) return { available: false, reason: err.message };
       return { available: false, reason: 'The simulation backend is not reachable right now.' };
     }
   };
@@ -406,7 +412,7 @@ export function createLab({ key, log = console, sim = null, simUrl = '', dailyRu
       box = await sim.create(vulns);
       if (!SANDBOX_ID.test(String(box?.id))) throw new Error('the simulation returned no sandbox id');
       const spec = await sim.spec(box.id);
-      const tests = catalogTests(catalog);
+      const tests = PLAYGROUND_TESTS;
       const baseUrl = sandboxBase(box.id);
       project = {
         id: `labp_${randomToken(6).replace(/-/g, '_')}`,
