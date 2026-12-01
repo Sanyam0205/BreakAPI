@@ -20,6 +20,13 @@ jobs:
           ref: ${{ vars.SIM_REF }}
           token: ${{ secrets.SIM_REPO_TOKEN || github.token }}
           path: .sim
+      - name: Show which sim was checked out
+        env:
+          SIM_REF: ${{ vars.SIM_REF }}
+        run: |
+          echo "SIM_REF variable: '${SIM_REF}' (empty means the sim's default branch)"
+          echo "sim checked out: $(git -C .sim rev-parse --abbrev-ref HEAD) @ $(git -C .sim rev-parse --short HEAD)"
+          grep -n 'CATALOG_VERSION =' .sim/src/vulns.js
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
