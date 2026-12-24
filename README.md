@@ -1,6 +1,21 @@
+<div align="center">
+
 # breakAPI
 
 **How secure is your API?**
+
+[Live demo](https://breakapi.netlify.app/#/lab) · [Quick start](#quick-start) · [How a scan stays safe](#how-a-scan-stays-safe) · [Checks](#checks) · [Security](SECURITY.md)
+
+<img src=".github/assets/demo.webp" alt="The breakAPI demo lab: five flaws are planted in a sandbox API, a scan runs, and all five planted flaws are found with no false alarms" width="880">
+
+<br>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/stack-dark.svg">
+  <img src=".github/assets/stack-light.svg" alt="Built with Node.js, JavaScript, OpenAPI, JWT, HTML, CSS, GitHub Actions and Netlify" width="700">
+</picture>
+
+</div>
 
 breakAPI checks APIs you own, or are authorized to test, for common security weaknesses: broken access control, authentication gaps, cross-account data exposure (IDOR/BOLA), unsafe input handling, misconfiguration and missing rate limits.
 
