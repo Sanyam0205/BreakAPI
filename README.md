@@ -4,7 +4,7 @@
 
 **How secure is your API?**
 
-[Live demo](https://breakapi.netlify.app/#/lab) · [Quick start](#quick-start) · [How a scan stays safe](#how-a-scan-stays-safe) · [Checks](#checks) · [Security](SECURITY.md)
+[Demo video](https://itsamesanyam.netlify.app/projects/breakapi.mp4) · [Quick start](#quick-start) · [How a scan stays safe](#how-a-scan-stays-safe) · [Checks](#checks) · [Security](SECURITY.md)
 
 <img src=".github/assets/demo.webp" alt="The breakAPI demo lab: five flaws are planted in a sandbox API, a scan runs, and all five planted flaws are found with no false alarms" width="880">
 
