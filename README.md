@@ -23,7 +23,7 @@ breakAPI checks APIs you own, or are authorized to test, for common security wea
 
 > This is a testing demo application only. It finds indicators of risk; it cannot prove an API is secure. Read [what the consent process does not guarantee](#what-the-consent-process-does-not-guarantee) before testing anything that isn't your own.
 
-- Zero dependencies, no build step: Node.js 22 or later, a hand-written server and a vanilla JS single-page app.
+- Zero dependencies, no build step: Node.js 22 or later, a plain Node server and a vanilla JS single-page app.
 - A **demo lab** anyone can try without an account: fixed examples, plus a **playground** where you choose which vulnerabilities to plant in a simulated SaaS API and see whether breakAPI finds them.
 - A guarded scanner for **real APIs**, with recorded consent, proof of control, request budgets and a hard stop on anything out of scope.
 

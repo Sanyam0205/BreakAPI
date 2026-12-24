@@ -28,6 +28,8 @@ dist/
 /sim/
 
 # local workflow docs
+CLAUDE.md
+.claude/
 /docs/*
 !/docs/EXAMPLES.md
 !/docs/DEPLOY-*.md
